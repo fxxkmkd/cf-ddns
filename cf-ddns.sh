@@ -421,7 +421,7 @@ verify_and_save_cf() {
     return 0
 }
 
-# ==================== 华为云 专用模块 (按需调用 Python3 签名) ====================
+# ==================== 华为云 专用模块 (多区域节点自动故障转移 + Python3 签名) ====================
 hw_api() {
     local method="$1"
     local uri="$2"
@@ -435,11 +435,29 @@ raw_uri = sys.argv[2]
 body = sys.argv[3] if len(sys.argv) > 3 else ""
 ak = sys.argv[4]
 sk = sys.argv[5]
+custom_ep = sys.argv[6].strip() if len(sys.argv) > 6 else ""
 
-host = "dns.myhuaweicloud.com"
+# 华为云全区域 DNS API 节点池 (覆盖全球/亚太/国内主要区域，自动故障转移)
+endpoints = [
+    "dns.myhuaweicloud.com",              # 默认全局接入点
+    "dns.ap-southeast-3.myhuaweicloud.com", # 亚太-新加坡 (海外/港台机高可用)
+    "dns.ap-southeast-1.myhuaweicloud.com", # 亚太-香港
+    "dns.ap-southeast-2.myhuaweicloud.com", # 亚太-曼谷
+    "dns.cn-south-1.myhuaweicloud.com",     # 华南-广州
+    "dns.cn-north-4.myhuaweicloud.com",     # 华北-北京四
+    "dns.cn-east-3.myhuaweicloud.com",      # 华东-上海一
+    "dns.cn-north-1.myhuaweicloud.com",     # 华北-北京一
+    "dns.cn-east-2.myhuaweicloud.com",      # 华东-上海二
+    "dns.cn-southwest-2.myhuaweicloud.com"  # 西南-贵阳一
+]
+
+if custom_ep:
+    if custom_ep in endpoints:
+        endpoints.remove(custom_ep)
+    endpoints.insert(0, custom_ep)
+
 parsed = urllib.parse.urlsplit(raw_uri)
 path = parsed.path
-
 canonical_uri = path if path.endswith("/") else path + "/"
 
 qsl = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
@@ -449,40 +467,48 @@ canonical_query = "&".join(
     urllib.parse.quote(k, safe=safe_chars) + "=" + urllib.parse.quote(v, safe=safe_chars)
     for k, v in qsl
 )
-
 actual_uri = path + ("?" + canonical_query if canonical_query else "")
-endpoint = "https://" + host + actual_uri
-
-t = datetime.datetime.now(datetime.timezone.utc)
-sdk_date = t.strftime("%Y%m%dT%H%M%SZ")
 
 body_bytes = body.encode("utf-8")
 payload_hash = hashlib.sha256(body_bytes).hexdigest()
-
 signed_headers = "content-type;host;x-sdk-date"
-canonical_headers = f"content-type:application/json\nhost:{host}\nx-sdk-date:{sdk_date}\n"
 
-canonical_request = f"{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-req_hash = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
-string_to_sign = f"SDK-HMAC-SHA256\n{sdk_date}\n{req_hash}"
+last_err = "all endpoints failed"
 
-signature = hmac.new(sk.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
-auth_header = f"SDK-HMAC-SHA256 Access={ak}, SignedHeaders={signed_headers}, Signature={signature}"
+for host in endpoints:
+    endpoint_url = "https://" + host + actual_uri
+    t = datetime.datetime.now(datetime.timezone.utc)
+    sdk_date = t.strftime("%Y%m%dT%H%M%SZ")
 
-req = urllib.request.Request(endpoint, data=body_bytes if body else None, method=method)
-req.add_header("Authorization", auth_header)
-req.add_header("Host", host)
-req.add_header("X-Sdk-Date", sdk_date)
-req.add_header("Content-Type", "application/json")
+    canonical_headers = f"content-type:application/json\nhost:{host}\nx-sdk-date:{sdk_date}\n"
+    canonical_request = f"{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    req_hash = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    string_to_sign = f"SDK-HMAC-SHA256\n{sdk_date}\n{req_hash}"
 
-try:
-    with urllib.request.urlopen(req, timeout=8) as response:
-        print(response.read().decode("utf-8"))
-except urllib.error.HTTPError as e:
-    print(e.read().decode("utf-8"))
-except Exception as e:
-    print(json.dumps({"error": str(e)}))
-' "$method" "$uri" "$body" "$HW_AK" "$HW_SK"
+    signature = hmac.new(sk.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    auth_header = f"SDK-HMAC-SHA256 Access={ak}, SignedHeaders={signed_headers}, Signature={signature}"
+
+    req = urllib.request.Request(endpoint_url, data=body_bytes if body else None, method=method)
+    req.add_header("Authorization", auth_header)
+    req.add_header("Host", host)
+    req.add_header("X-Sdk-Date", sdk_date)
+    req.add_header("Content-Type", "application/json")
+
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            print(response.read().decode("utf-8"))
+            sys.exit(0)
+    except urllib.error.HTTPError as e:
+        # HTTP 业务错误（如 AK/SK 错误、域名不存在等）直接返回内容，无需切换节点
+        print(e.read().decode("utf-8"))
+        sys.exit(0)
+    except Exception as e:
+        # 网络超时、连接重置或 SSL 阻断时，记录错误并自动尝试下一个区域节点
+        last_err = f"{host}: {str(e)}"
+        continue
+
+print(json.dumps({"error": last_err}))
+' "$method" "$uri" "$body" "$HW_AK" "$HW_SK" "${HW_ENDPOINT:-}"
 }
 
 hw_parse_id() {
