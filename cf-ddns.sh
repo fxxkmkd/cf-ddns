@@ -108,6 +108,7 @@ persist_self() {
             verify_and_save_cf \
             hw_api \
             hw_parse_id \
+            hw_sync_record \
             verify_and_save_hw \
             configure_ddns \
             modify_config_menu \
@@ -428,14 +429,15 @@ hw_api() {
     local body="$3"
 
     python3 -c '
-import sys, hmac, hashlib, datetime, urllib.request, urllib.error, urllib.parse, json
+import sys, hmac, hashlib, datetime, urllib.request, urllib.error, urllib.parse, json, http.client
 
 method = sys.argv[1].upper()
 raw_uri = sys.argv[2]
 body = sys.argv[3] if len(sys.argv) > 3 else ""
 ak = sys.argv[4]
 sk = sys.argv[5]
-custom_ep = sys.argv[6].strip() if len(sys.argv) > 6 else ""
+custom_ep = sys.argv[6].strip()
+preferred_ep = sys.argv[7]
 
 # 华为云全区域 DNS API 节点池 (覆盖全球/亚太/国内主要区域，自动故障转移)
 endpoints = [
@@ -456,6 +458,10 @@ if custom_ep:
         endpoints.remove(custom_ep)
     endpoints.insert(0, custom_ep)
 
+if preferred_ep in endpoints:
+    endpoints.remove(preferred_ep)
+    endpoints.insert(0, preferred_ep)
+
 parsed = urllib.parse.urlsplit(raw_uri)
 path = parsed.path
 canonical_uri = path if path.endswith("/") else path + "/"
@@ -473,7 +479,7 @@ body_bytes = body.encode("utf-8")
 payload_hash = hashlib.sha256(body_bytes).hexdigest()
 signed_headers = "content-type;host;x-sdk-date"
 
-last_err = "all endpoints failed"
+failures = []
 
 for host in endpoints:
     endpoint_url = "https://" + host + actual_uri
@@ -496,19 +502,48 @@ for host in endpoints:
 
     try:
         with urllib.request.urlopen(req, timeout=5) as response:
-            print(response.read().decode("utf-8"))
-            sys.exit(0)
-    except urllib.error.HTTPError as e:
-        # HTTP 业务错误（如 AK/SK 错误、域名不存在等）直接返回内容，无需切换节点
-        print(e.read().decode("utf-8"))
+            result = json.load(response)
+        if not isinstance(result, dict):
+            raise ValueError("invalid JSON response")
+        result["_ddns_endpoint"] = host
+        print(json.dumps(result))
         sys.exit(0)
-    except Exception as e:
-        # 网络超时、连接重置或 SSL 阻断时，记录错误并自动尝试下一个区域节点
-        last_err = f"{host}: {str(e)}"
-        continue
+    except urllib.error.HTTPError as e:
+        try:
+            error = json.loads(e.read(4096))
+            if not isinstance(error, dict):
+                error = {}
+        except (ValueError, OSError, http.client.HTTPException):
+            error = {}
+        finally:
+            e.close()
 
-print(json.dumps({"error": last_err}))
-' "$method" "$uri" "$body" "$HW_AK" "$HW_SK" "${HW_ENDPOINT:-}"
+        code = error.get("code") or error.get("error_code") or ""
+        message = error.get("message") or error.get("error_msg") or ""
+        detail = f"HTTP {e.code} {code} {message}".strip()
+        if code == "DNS.0004" and method == "GET" and path.endswith("/recordsets"):
+            print(json.dumps({"recordsets": [], "_ddns_endpoint": host}))
+            sys.exit(0)
+        if e.code == 404 and code == "DNS.0313":
+            print(f"{method} {host}: {detail}")
+            sys.exit(3)
+        retryable = code in ("DNS.0001", "DNS.0003", "DNS.0314") or e.code in (408, 429) or e.code >= 500
+        if method == "POST" and code in ("DNS.0016", "DNS.0312"):
+            retryable = True
+        if not retryable:
+            print(f"{method} {host}: {detail}")
+            sys.exit(1)
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        detail = str(e)
+
+    failures.append(f"{host}: {detail}")
+    # 创建响应失败后，下一轮先查记录，再决定是否创建。
+    if method == "POST":
+        break
+
+print(f"{method}: " + "; ".join(failures))
+sys.exit(75)
+' "$method" "$uri" "$body" "$HW_AK" "$HW_SK" "${HW_ENDPOINT:-}" "${4:-}"
 }
 
 hw_parse_id() {
@@ -518,25 +553,111 @@ hw_parse_id() {
     local target_type="$4"
 
     python3 -c '
-import sys, json
+import sys, json, ipaddress
 try:
     data = json.loads(sys.argv[1])
-    key = sys.argv[2]
-    t_name = sys.argv[3]
-    t_type = sys.argv[4]
+    key, name, record_type = sys.argv[2:5]
     if key == "direct":
-        print(data.get("id", ""))
+        if not data["id"] or not isinstance(data["records"], list):
+            sys.exit(1)
+        print(data["id"])
+    elif key == "endpoint":
+        print(data["_ddns_endpoint"])
+    elif key == "matches":
+        records = data["records"]
+        matches = (
+            len(records) == 1
+            and ipaddress.ip_address(records[0]) == ipaddress.ip_address(name)
+            and data["ttl"] == int(record_type)
+        )
+        sys.exit(0 if matches else 1)
     else:
-        for item in data.get(key, []):
-            if t_name and item.get("name") != t_name:
+        items = data[key]
+        if not isinstance(items, list):
+            sys.exit(1)
+        for item in items:
+            if name and item.get("name", "").lower() != name.lower():
                 continue
-            if t_type and item.get("type") != t_type:
+            if record_type and item.get("type") != record_type:
                 continue
-            print(item.get("id", ""))
+            if not item.get("id"):
+                sys.exit(1)
+            print(item["id"])
             break
-except Exception:
-    pass
+except (TypeError, ValueError, KeyError, AttributeError):
+    sys.exit(1)
 ' "$json_str" "$list_key" "$target_name" "$target_type"
+}
+
+hw_sync_record() {
+    local ip="$1" cached_ip="$2" mode="$3" force="$4"
+    local name="${RECORD_NAME%.}." ttl="${HW_TTL:-1}"
+    local uri="/v2/zones/${ZONE_ID}/recordsets"
+    local record_id="$RECORD_ID" resp status endpoint method
+    local payload="{\"name\":\"${name}\",\"type\":\"${RECORD_TYPE}\",\"records\":[\"${ip}\"],\"ttl\":${ttl}}"
+
+    if [ -n "$record_id" ] && [ "$mode" = "daemon" ] && [ "$force" -eq 0 ] && [ "$ip" = "$cached_ip" ]; then
+        if resp=$(hw_api GET "$uri/$record_id" ""); then
+            if ! hw_parse_id "$resp" direct "" "" >/dev/null; then
+                printf '%s\n' "读取记录失败：响应格式异常"
+                return 75
+            fi
+            if hw_parse_id "$resp" matches "$ip" "$ttl"; then
+                return 0
+            fi
+        else
+            status=$?
+            if [ "$status" -ne 3 ]; then
+                printf '%s\n' "$resp"
+                return "$status"
+            fi
+            record_id=""
+        fi
+    fi
+
+    if [ -n "$record_id" ]; then
+        if resp=$(hw_api PUT "$uri/$record_id" "$payload"); then
+            hw_parse_id "$resp" direct "" "" || {
+                printf '%s\n' "更新记录失败：响应格式异常"
+                return 75
+            }
+            return 0
+        else
+            status=$?
+            if [ "$status" -ne 3 ]; then
+                printf '%s\n' "$resp"
+                return "$status"
+            fi
+        fi
+    fi
+
+    if resp=$(hw_api GET "$uri?name=$name&type=$RECORD_TYPE&search_mode=equal" ""); then
+        if ! record_id=$(hw_parse_id "$resp" recordsets "$name" "$RECORD_TYPE") ||
+           ! endpoint=$(hw_parse_id "$resp" endpoint "" ""); then
+            printf '%s\n' "查询记录列表失败：响应格式异常"
+            return 75
+        fi
+    else
+        status=$?
+        printf '%s\n' "$resp"
+        return "$status"
+    fi
+
+    method=POST
+    if [ -n "$record_id" ]; then
+        method=PUT
+        uri="$uri/$record_id"
+    fi
+    if resp=$(hw_api "$method" "$uri" "$payload" "$endpoint"); then
+        hw_parse_id "$resp" direct "" "" || {
+            printf '%s\n' "写入记录失败：响应格式异常"
+            return 75
+        }
+    else
+        status=$?
+        printf '%s\n' "$resp"
+        return "$status"
+    fi
 }
 
 verify_and_save_hw() {
@@ -555,9 +676,9 @@ verify_and_save_hw() {
 
     echo -e "${YELLOW}正在验证华为云 AK/SK 权限...${RESET}"
     local test_resp
-    test_resp=$(hw_api "GET" "/v2/zones?limit=1" "")
-    if ! echo "$test_resp" | grep -q '"zones"'; then
-        echo -e "${RED}验证失败！请检查 AK/SK 是否正确，返回信息: ${test_resp}${RESET}"
+    if ! test_resp=$(hw_api "GET" "/v2/zones?limit=1" "") ||
+       ! echo "$test_resp" | grep -q '"zones"'; then
+        echo -e "${RED}华为云 API 验证失败: ${test_resp}${RESET}"
         return 1
     fi
 
@@ -569,8 +690,11 @@ verify_and_save_hw() {
     while true; do
         local check_name="${candidate}."
         local resp
-        resp=$(hw_api "GET" "/v2/zones?name=${check_name}" "")
-        zone_id=$(hw_parse_id "$resp" "zones" "$check_name" "")
+        if ! resp=$(hw_api "GET" "/v2/zones?name=${check_name}" "") ||
+           ! zone_id=$(hw_parse_id "$resp" "zones" "$check_name" ""); then
+            echo -e "${RED}查询华为云托管域名失败: ${resp}${RESET}"
+            return 1
+        fi
         if [ -n "$zone_id" ]; then
             zone_name="$candidate"
             break
@@ -589,8 +713,11 @@ verify_and_save_hw() {
 
     local query_name="${v_domain}."
     local record_resp record_id
-    record_resp=$(hw_api "GET" "/v2/zones/${zone_id}/recordsets?name=${query_name}&type=${v_type}" "")
-    record_id=$(hw_parse_id "$record_resp" "recordsets" "$query_name" "$v_type")
+    if ! record_resp=$(hw_api "GET" "/v2/zones/${zone_id}/recordsets?name=${query_name}&type=${v_type}&search_mode=equal" "") ||
+       ! record_id=$(hw_parse_id "$record_resp" "recordsets" "$query_name" "$v_type"); then
+        echo -e "${RED}查询华为云记录失败: ${record_resp}${RESET}"
+        return 1
+    fi
 
     {
         printf 'PROVIDER="huawei"\n'
@@ -799,6 +926,7 @@ modify_config_menu() {
 
 # ==================== 统一更新逻辑 ====================
 update_ddns() {
+    local force="${2:-0}"
     local mode="$1"
 
     if [ ! -f "$CONFIG_FILE" ]; then
@@ -817,53 +945,41 @@ update_ddns() {
     if [ -z "$current_ip" ]; then
         log_msg "错误: 国际与国内检测源均无法获取本机公网 ${RECORD_TYPE} 地址，已保留原记录"
         [ "$mode" = "interactive" ] && echo -e "${RED}无法获取本机公网 IP (国际/国内源均失败)，已安全保留原解析记录！${RESET}"
+        [ "$PROVIDER" = "huawei" ] && return 75
         return 1
     fi
 
     cached_ip=""
     [ -f "$IP_CACHE_FILE" ] && cached_ip=$(tr -d '[:space:]' < "$IP_CACHE_FILE")
 
-    if [ "$current_ip" = "$cached_ip" ] && [ "$mode" != "interactive" ]; then
-        return 0
+    if [ "$current_ip" = "$cached_ip" ] && [ "$mode" = "daemon" ] && [ "$force" -eq 0 ]; then
+        if [ "$PROVIDER" != "huawei" ] || (( SECONDS < ${hw_next_sync:-0} )); then
+            return 0
+        fi
     fi
 
     [ "$mode" = "interactive" ] && echo -e "当前公网 IP: ${CYAN}${current_ip}${RESET}，正在同步至 ${PROVIDER}..."
 
     if [ "$PROVIDER" = "huawei" ]; then
-        local formatted_name="${RECORD_NAME}."
-        local ttl_val="${HW_TTL:-1}"
-        local update_resp
-        local payload="{\"name\":\"${formatted_name}\",\"type\":\"${RECORD_TYPE}\",\"records\":[\"${current_ip}\"],\"ttl\":${ttl_val}}"
-
-        if [ -z "$RECORD_ID" ]; then
-            local find_resp
-            find_resp=$(hw_api "GET" "/v2/zones/${ZONE_ID}/recordsets?name=${formatted_name}&type=${RECORD_TYPE}" "")
-            RECORD_ID=$(hw_parse_id "$find_resp" "recordsets" "$formatted_name" "$RECORD_TYPE")
-            [ -n "$RECORD_ID" ] && sed -i "s/^RECORD_ID=.*/RECORD_ID=\"${RECORD_ID}\"/" "$CONFIG_FILE"
-        fi
-
-        if [ -n "$RECORD_ID" ]; then
-            update_resp=$(hw_api "PUT" "/v2/zones/${ZONE_ID}/recordsets/${RECORD_ID}" "$payload")
-            if ! echo "$update_resp" | grep -q '"records"'; then
-                RECORD_ID=""
-                sed -i "s/^RECORD_ID=.*/RECORD_ID=\"\"/" "$CONFIG_FILE"
+        local sync_result status
+        if sync_result=$(hw_sync_record "$current_ip" "$cached_ip" "$mode" "$force"); then
+            if [ -n "$sync_result" ]; then
+                if [ "$sync_result" != "$RECORD_ID" ]; then
+                    sed -i "s/^RECORD_ID=.*/RECORD_ID=\"${sync_result}\"/" "$CONFIG_FILE"
+                fi
+                echo "$current_ip" > "$IP_CACHE_FILE"
+                log_msg "华为云已接受更新: ${RECORD_NAME} -> ${current_ip} (TTL: ${HW_TTL:-1}s)"
+                [ "$mode" = "interactive" ] && echo -e "${GREEN}华为云已接受更新！${RECORD_NAME} -> ${current_ip} (TTL: ${HW_TTL:-1}秒)${RESET}"
             fi
-        fi
-
-        if [ -z "$RECORD_ID" ]; then
-            update_resp=$(hw_api "POST" "/v2/zones/${ZONE_ID}/recordsets" "$payload")
-            RECORD_ID=$(hw_parse_id "$update_resp" "direct" "" "")
-            [ -n "$RECORD_ID" ] && sed -i "s/^RECORD_ID=.*/RECORD_ID=\"${RECORD_ID}\"/" "$CONFIG_FILE"
-        fi
-
-        if echo "$update_resp" | grep -q '"records"'; then
-            echo "$current_ip" > "$IP_CACHE_FILE"
-            log_msg "更新成功(华为云): ${RECORD_NAME} -> ${current_ip} (TTL: ${ttl_val}s)"
-            [ "$mode" = "interactive" ] && echo -e "${GREEN}华为云 DDNS 更新成功！${RECORD_NAME} -> ${current_ip} (TTL: ${ttl_val}秒)${RESET}"
+            if [ "$mode" = "daemon" ]; then
+                hw_next_sync=$((SECONDS + 900))
+            fi
+            return 0
         else
-            log_msg "更新失败(华为云): ${update_resp}"
-            [ "$mode" = "interactive" ] && echo -e "${RED}更新失败，返回信息: ${update_resp}${RESET}"
-            return 1
+            status=$?
+            log_msg "同步失败(华为云): ${sync_result}"
+            [ "$mode" = "interactive" ] && echo -e "${RED}华为云同步失败: ${sync_result}${RESET}"
+            return "$status"
         fi
     else
         local payload="{\"type\":\"${RECORD_TYPE}\",\"name\":\"${RECORD_NAME}\",\"content\":\"${current_ip}\",\"ttl\":60,\"proxied\":${PROXIED}}"
@@ -908,6 +1024,10 @@ update_ddns() {
 # 后台守护循环 (单实例互斥 + 实时读取间隔)
 run_daemon() {
     local arg_interval="$1"
+    local hw_next_sync=0 retry_delay=10 sleep_time update_status
+    local force_interval=1800
+    local next_force=$((SECONDS + force_interval))
+    local force_pending=0 until_force
 
     if [ -f "$PID_FILE" ]; then
         local old_pid
@@ -936,8 +1056,38 @@ run_daemon() {
             tmp_int=$(tr -cd '0-9' < "$INTERVAL_FILE")
             [ -n "$tmp_int" ] && interval="$tmp_int"
         fi
-        update_ddns "daemon"
-        sleep "$interval" &
+        if (( SECONDS >= next_force )); then
+            force_pending=1
+            next_force=$((SECONDS + force_interval))
+            log_msg "开始每 30 分钟一次的强制 DDNS 同步"
+        fi
+
+        update_status=0
+        update_ddns "daemon" "$force_pending" || update_status=$?
+        if [ "$update_status" -ne 75 ] || [ "$PROVIDER" != "huawei" ]; then
+            force_pending=0
+        fi
+        sleep_time="$interval"
+        if [ "$PROVIDER" = "huawei" ] && [ "$update_status" -eq 75 ]; then
+            if [ "$retry_delay" -lt "$interval" ]; then
+                sleep_time="$retry_delay"
+            fi
+            if [ "$retry_delay" -lt 60 ]; then
+                retry_delay=$((retry_delay * 2))
+                [ "$retry_delay" -le 60 ] || retry_delay=60
+            fi
+        else
+            retry_delay=10
+        fi
+        # 到强制刷新时间即唤醒，即使常规检测间隔更长。
+        until_force=$((next_force - SECONDS))
+        if (( until_force <= 0 )); then
+            continue
+        fi
+        if (( until_force < sleep_time )); then
+            sleep_time="$until_force"
+        fi
+        sleep "$sleep_time" &
         wait $! 2>/dev/null || true
     done
 }
